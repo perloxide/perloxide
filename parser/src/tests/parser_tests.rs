@@ -12114,11 +12114,29 @@ fn glob_thing_access() {
     // *foo{SCALAR} → typeglob slot access.
     let e = parse_expr_str("*foo{SCALAR};");
     match &e.kind {
-        ExprKind::ArrowDeref(recv, ArrowTarget::HashElem(key)) => {
-            assert!(matches!(recv.kind, ExprKind::GlobVar(ref n) if n == "foo"));
-            assert!(matches!(key.kind, ExprKind::StringLit(ref s) if s == "SCALAR"));
+        ExprKind::GlobSlot(glob, slot) => {
+            assert!(matches!(glob.kind, ExprKind::GlobVar(ref n) if n == "foo"));
+            assert!(matches!(slot.kind, ExprKind::StringLit(ref s) if s == "SCALAR"));
         }
-        other => panic!("expected ArrowDeref(GlobVar, HashElem), got {other:?}"),
+        other => panic!("expected GlobSlot(GlobVar, StringLit), got {other:?}"),
+    }
+}
+
+#[test]
+fn glob_slot_is_distinct_from_hash_element() {
+    // Verified against perl 5.44.0: `*X{IO}` is the IO handle in the glob, and `*X->{IO}` is `$X{IO}`.  Only the node
+    // kinds are compared, because the spans differ in any case.
+    let slot = parse_expr_str("*X{IO};");
+    let elem = parse_expr_str("*X->{IO};");
+    assert_ne!(std::mem::discriminant(&slot.kind), std::mem::discriminant(&elem.kind), "both parse as {:?}", slot.kind);
+}
+
+#[test]
+fn glob_arrow_subscript_is_a_hash_element() {
+    // Verified against perl 5.44.0: `*foo->{IO}` is `$foo{IO}`, not the IO slot of `*foo`.
+    for src in ["*foo->{IO};", "*$g->{IO};"] {
+        let e = parse_expr_str(src);
+        assert!(matches!(&e.kind, ExprKind::ArrowDeref(_, ArrowTarget::HashElem(_))), "expected {src:?} to be a hash element, got {:?}", e.kind);
     }
 }
 
@@ -18506,4 +18524,568 @@ fn override_shift_by_imported_sub() {
         Ok(prog) => panic!("expected a syntax error with shift imported, got {:?}", prog.statements),
         Err(e) => assert_eq!(e.message, "syntax error"),
     }
+}
+
+// ── Ordinary forms the parser does not accept yet ───────────
+// Every source in this section was verified against perl 5.44.0 with `perl -c`, and its grouping with B::Deparse.
+// Deparse shows only `(return)` for a bare `return` followed by an operator, because perl drops the unreachable right
+// operand.
+
+/// A source and the check its sole expression must satisfy.
+type ExprCase = (&'static str, fn(&Expr) -> bool);
+
+/// Assert that each source parses to exactly one expression statement whose expression satisfies its check, and report
+/// every one that does not.
+fn assert_exprs(rule: &str, cases: &[ExprCase]) {
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(src, check)| match try_parse(src) {
+            Err(e) => Some(format!("{src}: error {}", e.message)),
+            Ok(prog) => match prog.statements.iter().filter(|s| !matches!(s.kind, StmtKind::Empty)).collect::<Vec<_>>().as_slice() {
+                [Statement { kind: StmtKind::Expr(e), .. }] => (!check(e)).then(|| format!("{src}: {:?}", e.kind)),
+                other => Some(format!("{src}: {} statements, expected one expression", other.len())),
+            },
+        })
+        .collect();
+    assert!(failures.is_empty(), "{rule}: {failures:#?}");
+}
+
+/// `e` without any parentheses around it.
+fn strip_parens(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Paren(inner) => strip_parens(inner),
+        _ => e,
+    }
+}
+
+/// Is `e` a `return` with no operand?
+fn is_bare_return(e: &Expr) -> bool {
+    matches!(strip_parens(e).kind, ExprKind::Return(None))
+}
+
+/// Is `e` a `die`, `warn`, `exit` or `print` with no arguments?  A `print` may instead record the implied `$_`.
+fn is_bare_list_op(e: &Expr) -> bool {
+    match &strip_parens(e).kind {
+        ExprKind::PrintOp(_, None, args) => args.is_empty() || matches!(args.as_slice(), [Expr { kind: ExprKind::DefaultVar, .. }]),
+        ExprKind::FuncCall(name, args) | ExprKind::ListOp(name, args) => matches!(name.as_str(), "CORE::die" | "CORE::warn" | "CORE::exit") && args.is_empty(),
+        _ => false,
+    }
+}
+
+/// The name of a variable or glob, ordinary or special.
+fn variable_name(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::ScalarVar(n)
+        | ExprKind::ArrayVar(n)
+        | ExprKind::HashVar(n)
+        | ExprKind::GlobVar(n)
+        | ExprKind::SpecialVar(n)
+        | ExprKind::SpecialArrayVar(n)
+        | ExprKind::SpecialHashVar(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// Is `e` a call to the sub `name` with `argc` arguments?
+fn is_call(e: &Expr, name: &str, argc: usize) -> bool {
+    matches!(call_parts(e), Some((n, args)) if n == name && args.len() == argc)
+}
+
+// `return` takes an optional list.  Its operand is absent whenever the next token cannot begin a term, not only before
+// `;`, `}` and the end of the input.
+
+#[test]
+fn return_bare_then_statement_modifier() {
+    let failures: Vec<String> = [
+        ("return if $x;", PostfixKind::If),
+        ("return unless $x;", PostfixKind::Unless),
+        ("return while $x;", PostfixKind::While),
+        ("return until $x;", PostfixKind::Until),
+        ("return for $x;", PostfixKind::For),
+        ("return foreach $x;", PostfixKind::For),
+    ]
+    .iter()
+    .filter_map(|(src, kind)| match try_parse(src) {
+        Err(e) => Some(format!("{src}: error {}", e.message)),
+        Ok(_) => {
+            let e = sole_expr(src);
+            let ok = matches!(&e.kind, ExprKind::PostfixControl(k, body, _) if k == kind && is_bare_return(body));
+            (!ok).then(|| format!("{src}: {:?}", e.kind))
+        }
+    })
+    .collect();
+    assert!(failures.is_empty(), "each is a bare return with a statement modifier: {failures:#?}");
+}
+
+#[test]
+fn return_bare_then_operator() {
+    fn lhs_is_return(e: &Expr, op: BinOp) -> bool {
+        matches!(&e.kind, ExprKind::BinOp(o, lhs, _) if *o == op && is_bare_return(lhs))
+    }
+    assert_exprs(
+        "each is a bare return followed by the operator",
+        &[
+            ("return or 1;", |e| lhs_is_return(e, BinOp::LowOr)),
+            ("return and 1;", |e| lhs_is_return(e, BinOp::LowAnd)),
+            ("return xor 1;", |e| lhs_is_return(e, BinOp::LowXor)),
+            ("return || 1;", |e| lhs_is_return(e, BinOp::Or)),
+            ("return && 1;", |e| lhs_is_return(e, BinOp::And)),
+            ("return == 1;", |e| lhs_is_return(e, BinOp::NumEq)),
+            ("return . \"a\";", |e| lhs_is_return(e, BinOp::Concat)),
+            ("return ? 1 : 2;", |e| matches!(&e.kind, ExprKind::Ternary(cond, _, _) if is_bare_return(cond))),
+        ],
+    );
+}
+
+#[test]
+fn return_bare_then_closing_parenthesis() {
+    assert_exprs(
+        "each has a bare return before the closing parenthesis",
+        &[
+            ("($x || return);", |e| matches!(&strip_parens(e).kind, ExprKind::BinOp(BinOp::Or, _, rhs) if is_bare_return(rhs))),
+            ("f(return);", |e| matches!(call_parts(e), Some(("main::f", [arg])) if is_bare_return(arg))),
+        ],
+    );
+}
+
+#[test]
+fn return_bare_then_closing_bracket() {
+    let e = sole_expr("[return];");
+    assert!(matches!(&e.kind, ExprKind::AnonArray(elems) if matches!(elems.as_slice(), [r] if is_bare_return(r))), "expected [return], got {:?}", e.kind);
+}
+
+#[test]
+fn return_bare_then_colon() {
+    let e = sole_expr("$x ? return : 1;");
+    assert!(matches!(&e.kind, ExprKind::Ternary(_, then, _) if is_bare_return(then)), "expected $x ? return : 1, got {:?}", e.kind);
+}
+
+#[test]
+fn return_bare_then_comma() {
+    let e = sole_expr("return, 1;");
+    assert!(matches!(&e.kind, ExprKind::Comma(items) if matches!(items.as_slice(), [r, _] if is_bare_return(r))), "expected (return), 1, got {:?}", e.kind);
+}
+
+// The same rule decides whether the other operators that need no argument have one.
+
+#[test]
+fn bare_list_operator_then_token_that_cannot_begin_a_term() {
+    fn is_or(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::BinOp(BinOp::Or, lhs, _) if is_bare_list_op(lhs))
+    }
+    assert_exprs(
+        "each operator has no argument",
+        &[
+            ("print || 1;", is_or),
+            ("warn || 1;", is_or),
+            ("exit || 1;", is_or),
+            ("(print);", is_bare_list_op),
+            ("[print];", |e| matches!(&e.kind, ExprKind::AnonArray(elems) if matches!(elems.as_slice(), [p] if is_bare_list_op(p)))),
+            ("print, 1;", |e| matches!(&e.kind, ExprKind::Comma(items) if matches!(items.as_slice(), [p, _] if is_bare_list_op(p)))),
+            ("$x ? die : 1;", |e| matches!(&e.kind, ExprKind::Ternary(_, then, _) if is_bare_list_op(then))),
+        ],
+    );
+}
+
+// After the sigils `&` and `*` a keyword is an ordinary name: `&lstat` calls the sub main::lstat, never the builtin.
+// That includes the quote-like operators and the words of control statements.
+
+#[test]
+fn amp_call_of_a_sub_named_like_a_keyword() {
+    assert_exprs(
+        "each calls the sub of that name",
+        &[
+            ("&lstat($x);", |e| is_call(e, "main::lstat", 1)),
+            ("&gmtime($x);", |e| is_call(e, "main::gmtime", 1)),
+            ("&print;", |e| is_call(e, "main::print", 0)),
+            ("&s;", |e| is_call(e, "main::s", 0)),
+            ("&if;", |e| is_call(e, "main::if", 0)),
+            ("&return;", |e| is_call(e, "main::return", 0)),
+        ],
+    );
+}
+
+#[test]
+fn amp_name_like_a_keyword_as_an_operand() {
+    assert_exprs(
+        "each operand is the sub of that name",
+        &[
+            ("\\&print;", |e| matches!(&e.kind, ExprKind::Ref(sub) if is_call(sub, "main::print", 0))),
+            ("defined &lstat;", |e| matches!(call_parts(e), Some(("CORE::defined", [sub])) if is_call(sub, "main::lstat", 0))),
+            ("goto &lstat;", |e| matches!(call_parts(e), Some(("CORE::goto", [sub])) if is_call(sub, "main::lstat", 0))),
+        ],
+    );
+}
+
+#[test]
+fn glob_named_like_a_keyword() {
+    fn is_glob(e: &Expr, name: &str) -> bool {
+        matches!(&e.kind, ExprKind::GlobVar(n) if n == name)
+    }
+    assert_exprs(
+        "each is the glob of that name",
+        &[
+            ("*cmp;", |e| is_glob(e, "cmp")),
+            ("*q;", |e| is_glob(e, "q")),
+            ("*y;", |e| is_glob(e, "y")),
+            ("*sub;", |e| is_glob(e, "sub")),
+            ("*cmp = \\&f;", |e| matches!(&e.kind, ExprKind::Assign(_, lhs, _) if is_glob(lhs, "cmp"))),
+            ("*print{IO};", |e| matches!(&e.kind, ExprKind::GlobSlot(glob, _) if is_glob(glob, "print"))),
+        ],
+    );
+}
+
+#[test]
+fn braced_name_like_a_keyword() {
+    // `@{print}` is `@print`.  Whether the AST keeps the braces, as a dereference of a bareword, is left open.
+    fn names(e: &Expr, sigil: Sigil, name: &str) -> bool {
+        match &e.kind {
+            ExprKind::Deref(s, inner) => *s == sigil && matches!(&inner.kind, ExprKind::Bareword(n) if n == name),
+            ExprKind::ArrayVar(n) => sigil == Sigil::Array && n == name,
+            ExprKind::GlobVar(n) => sigil == Sigil::Glob && n == name,
+            ExprKind::FuncCall(n, args) => sigil == Sigil::Code && n.strip_prefix("main::") == Some(name) && args.is_empty(),
+            _ => false,
+        }
+    }
+    assert_exprs(
+        "each braced keyword is a name",
+        &[
+            ("@{if};", |e| names(e, Sigil::Array, "if")),
+            ("@{print};", |e| names(e, Sigil::Array, "print")),
+            ("*{cmp};", |e| names(e, Sigil::Glob, "cmp")),
+            ("&{print};", |e| names(e, Sigil::Code, "print")),
+        ],
+    );
+}
+
+// A leading `::` names the main package: `$::X` is `$main::X`.  The AST keeps the name as written, as it does for
+// `$main::X` and `&main::X`.
+
+#[test]
+fn leading_double_colon_names_the_main_package() {
+    assert_exprs(
+        "each names a symbol in the main package",
+        &[
+            ("$::X;", |e| matches!(&e.kind, ExprKind::ScalarVar(n) if n == "::X")),
+            ("@::X;", |e| matches!(&e.kind, ExprKind::ArrayVar(n) if n == "::X")),
+            ("%::X;", |e| matches!(&e.kind, ExprKind::HashVar(n) if n == "::X")),
+            ("*::X;", |e| matches!(&e.kind, ExprKind::GlobVar(n) if n == "::X")),
+            ("&::X;", |e| is_call(e, "::X", 0)),
+            ("::f();", |e| is_call(e, "::f", 0)),
+            ("$::X::Y;", |e| matches!(&e.kind, ExprKind::ScalarVar(n) if n == "::X::Y")),
+            ("${::X};", |e| matches!(&e.kind, ExprKind::ScalarVar(n) if n == "::X")),
+            ("$::X[0];", |e| matches!(&e.kind, ExprKind::ArrayElem(base, _) if variable_name(base) == Some("::X"))),
+            ("::X->new;", |e| matches!(&e.kind, ExprKind::MethodCall(class, m, _) if m == "new" && matches!(&class.kind, ExprKind::Bareword(n) if n == "::X"))),
+        ],
+    );
+}
+
+#[test]
+fn double_colon_alone_names_the_main_stash() {
+    assert_exprs(
+        "each uses the hash %::",
+        &[
+            ("%::;", |e| matches!(&e.kind, ExprKind::HashVar(n) if n == "::")),
+            ("$::{X};", |e| matches!(&e.kind, ExprKind::HashElem(base, _) if variable_name(base) == Some("::"))),
+        ],
+    );
+}
+
+// `*foo{THING}` also applies to a glob dereference.  Without this rule the subscript becomes a separate block
+// statement.
+
+#[test]
+fn glob_subscript_on_dereferences() {
+    fn is_slot(e: &Expr, name: &str) -> bool {
+        matches!(&e.kind, ExprKind::GlobSlot(glob, slot)
+            if matches!(glob.kind, ExprKind::Deref(Sigil::Glob, _)) && matches!(&slot.kind, ExprKind::StringLit(s) if s == name))
+    }
+    assert_exprs(
+        "each reads a slot of a dereferenced glob",
+        &[
+            ("*$g{IO};", |e| is_slot(e, "IO")),
+            ("*{$g}{IO};", |e| is_slot(e, "IO")),
+            ("*$$g{IO};", |e| is_slot(e, "IO")),
+            ("*{\"X\"}{HASH};", |e| is_slot(e, "HASH")),
+            ("\\*$g{IO};", |e| matches!(&e.kind, ExprKind::Ref(slot) if is_slot(slot, "IO"))),
+            // The arrow between the two subscripts is implied, as in `$x->{a}{b}`, which is a `HashElem` too.
+            ("*$g{HASH}{x};", |e| matches!(&e.kind, ExprKind::HashElem(slot, _) if is_slot(slot, "HASH"))),
+            ("*{$g}{CODE}->();", |e| matches!(&e.kind, ExprKind::MethodCall(slot, m, _) if m.is_empty() && is_slot(slot, "CODE"))),
+        ],
+    );
+}
+
+#[test]
+fn slices_of_special_variables() {
+    fn is_slice(e: &Expr, name: &str, count: usize) -> bool {
+        match &e.kind {
+            ExprKind::ArraySlice(base, items) | ExprKind::HashSlice(base, items) | ExprKind::KvHashSlice(base, items) => {
+                variable_name(base) == Some(name) && items.len() == count
+            }
+            _ => false,
+        }
+    }
+    fn is_hash_slice(e: &Expr, name: &str, count: usize) -> bool {
+        matches!(e.kind, ExprKind::HashSlice(..)) && is_slice(e, name, count)
+    }
+    fn is_kv_slice(e: &Expr, name: &str) -> bool {
+        matches!(e.kind, ExprKind::KvHashSlice(..)) && is_slice(e, name, 1)
+    }
+    fn is_array_slice(e: &Expr, name: &str) -> bool {
+        matches!(e.kind, ExprKind::ArraySlice(..)) && is_slice(e, name, 1)
+    }
+    assert_exprs(
+        "each is a slice of the special variable",
+        &[
+            ("@^H{'a', 'b'};", |e| is_hash_slice(e, "^H", 2)),
+            ("@{^H}{a};", |e| is_hash_slice(e, "^H", 1)),
+            ("@+{a};", |e| is_hash_slice(e, "+", 1)),
+            ("@-{a};", |e| is_hash_slice(e, "-", 1)),
+            ("@!{ENOENT};", |e| is_hash_slice(e, "!", 1)),
+            ("@0{a};", |e| is_hash_slice(e, "0", 1)),
+            ("%+{a};", |e| is_kv_slice(e, "+")),
+            ("%^H{a};", |e| is_kv_slice(e, "^H")),
+            ("@+[0];", |e| is_array_slice(e, "+")),
+            ("@{^CAPTURE}[0];", |e| is_array_slice(e, "^CAPTURE")),
+            ("@^W[0];", |e| is_array_slice(e, "^W")),
+        ],
+    );
+}
+
+// The parentheses after a file test, `stat` or `lstat` hold a whole expression, not only a term.
+
+#[test]
+fn stat_operand_is_a_parenthesized_expression() {
+    fn operand(e: &Expr) -> Option<&ExprKind> {
+        match &e.kind {
+            ExprKind::Filetest('e', StatTarget::Expr(arg)) | ExprKind::Stat(StatTarget::Expr(arg)) | ExprKind::Lstat(StatTarget::Expr(arg)) => {
+                Some(&strip_parens(arg).kind)
+            }
+            _ => None,
+        }
+    }
+    assert_exprs(
+        "each operand is the whole parenthesized expression",
+        &[
+            ("-e ($f = $x);", |e| matches!(operand(e), Some(ExprKind::Assign(..)))),
+            ("-e ($x || $y);", |e| matches!(operand(e), Some(ExprKind::BinOp(BinOp::Or, _, _)))),
+            ("-e ($x or $y);", |e| matches!(operand(e), Some(ExprKind::BinOp(BinOp::LowOr, _, _)))),
+            ("-e ($x ? $y : $z);", |e| matches!(operand(e), Some(ExprKind::Ternary(..)))),
+            ("stat ($f = $x);", |e| matches!(e.kind, ExprKind::Stat(_)) && matches!(operand(e), Some(ExprKind::Assign(..)))),
+            ("lstat ($f = $x);", |e| matches!(e.kind, ExprKind::Lstat(_)) && matches!(operand(e), Some(ExprKind::Assign(..)))),
+        ],
+    );
+}
+
+// `=>` is a comma in every list, whichever parsing path reads the list.  Each source must give the same AST, apart from
+// spans, as its spelling with `,`, so the operator, its filehandle or block, and every argument are compared.
+
+/// The Debug rendering of the statements of `src` without their spans.
+fn shape(src: &str) -> Result<String, String> {
+    let prog = try_parse(src).map_err(|e| format!("error {}", e.message))?;
+    let text = format!("{:?}", prog.statements);
+    let mut pieces = text.split("Span { ");
+    let mut out = pieces.next().unwrap_or_default().to_string();
+    for piece in pieces {
+        out.push_str(piece.split_once('}').map_or(piece, |(_, rest)| rest));
+    }
+    Ok(out)
+}
+
+/// Assert that each source with `=>` has the same AST as its spelling with `,`, which must be a single statement.
+fn assert_same_as_comma(cases: &[(&str, &str)]) {
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(fat, plain)| {
+            sole_expr(plain);
+            let (got, want) = (shape(fat), shape(plain));
+            (got != want).then(|| format!("{fat}: {got:?}, expected {want:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "=> is a comma in each: {failures:#?}");
+}
+
+#[test]
+fn fat_comma_in_builtin_list_operator_args() {
+    assert_same_as_comma(&[
+        ("bless({} => $c);", "bless({}, $c);"),
+        ("bless {} => $c;", "bless {}, $c;"),
+        ("bless {a => 1} => $c;", "bless {a => 1}, $c;"),
+        ("push(@a => 1);", "push(@a, 1);"),
+        ("push @a => 1;", "push @a, 1;"),
+        ("push @a, a => 1;", "push @a, 'a', 1;"),
+        ("join(',' => 1);", "join(',', 1);"),
+        ("join ',', a => 1;", "join ',', 'a', 1;"),
+    ]);
+}
+
+#[test]
+fn fat_comma_in_die_args() {
+    // `die` takes a list, so this also needs its keyword class corrected (keyword_class_list_operators).
+    let e = sole_expr("die a => 1;");
+    assert!(
+        matches!(call_parts(&e), Some(("CORE::die", [a, one]))
+            if matches!(&a.kind, ExprKind::StringLit(s) if s == "a") && matches!(one.kind, ExprKind::IntLit(1))),
+        "expected die('a', 1), got {:?}",
+        e.kind
+    );
+}
+
+#[test]
+fn fat_comma_in_print_args() {
+    assert_same_as_comma(&[
+        ("print(1 => 2);", "print(1, 2);"),
+        ("print 1 => 2;", "print 1, 2;"),
+        ("print a => 1;", "print 'a', 1;"),
+        ("print STDERR 1 => 2;", "print STDERR 1, 2;"),
+    ]);
+}
+
+#[test]
+fn fat_comma_in_sort_map_and_grep_args() {
+    assert_same_as_comma(&[
+        ("sort(1 => 2);", "sort(1, 2);"),
+        ("sort { $a <=> $b } 1 => 2;", "sort { $a <=> $b } 1, 2;"),
+        ("map({ $_ } 1 => 2);", "map({ $_ } 1, 2);"),
+        ("grep { $_ } 1 => 2;", "grep { $_ } 1, 2;"),
+    ]);
+}
+
+#[test]
+fn fat_comma_in_declared_sub_args() {
+    // A sub declared without a prototype takes a list without parentheses.
+    assert_same_as_comma(&[
+        ("sub foo; foo 1 => 2;", "sub foo; foo 1, 2;"),
+        ("sub foo; foo a => 1;", "sub foo; foo 'a', 1;"),
+        ("sub foo; foo 1, a => 2;", "sub foo; foo 1, 'a', 2;"),
+    ]);
+}
+
+#[test]
+fn fat_comma_in_prototyped_sub_args() {
+    assert_same_as_comma(&[
+        ("sub foo($$); foo 1 => 2;", "sub foo($$); foo 1, 2;"),
+        ("sub foo($$); foo(1 => 2);", "sub foo($$); foo(1, 2);"),
+        ("sub foo($$); foo a => 1;", "sub foo($$); foo 'a', 1;"),
+        ("sub foo($;$); foo 1 => 2;", "sub foo($;$); foo 1, 2;"),
+        ("sub foo(@); foo 1 => 2;", "sub foo(@); foo 1, 2;"),
+        ("sub foo($@); foo 1 => 2 => 3;", "sub foo($@); foo 1, 2, 3;"),
+        ("sub foo(\\@@); foo @a => 1;", "sub foo(\\@@); foo @a, 1;"),
+        ("sub foo(&@); foo { 1 } 2 => 3;", "sub foo(&@); foo { 1 } 2, 3;"),
+        ("sub foo(&$); foo sub { 1 } => 2;", "sub foo(&$); foo sub { 1 }, 2;"),
+    ]);
+}
+
+#[test]
+fn fat_comma_in_slice_subscripts() {
+    assert_same_as_comma(&[("@a[1 => 2];", "@a[1, 2];"), ("@h{1 => 2};", "@h{1, 2};")]);
+}
+
+// POD may be the last thing in the input or in a block: no statement need follow `=cut`, and POD without `=cut` runs to
+// the end of the input.
+
+#[test]
+fn pod_at_end_of_input() {
+    let failures: Vec<String> = ["1;\n\n=pod\n\ntext\n\n=cut\n", "1;\n\n=pod\n\ntext\n\n=cut", "1;\n\n=pod\n\ntext\n", "1;\n\n=cut\n"]
+        .iter()
+        .filter_map(|src| match try_parse(src) {
+            Err(e) => Some(format!("{src:?}: error {}", e.message)),
+            Ok(_) => {
+                let e = sole_expr(src);
+                (!matches!(e.kind, ExprKind::IntLit(1))).then(|| format!("{src:?}: {:?}", e.kind))
+            }
+        })
+        .collect();
+    assert!(failures.is_empty(), "each is the statement 1 followed by POD: {failures:#?}");
+}
+
+#[test]
+fn pod_is_the_whole_input() {
+    let prog = try_parse("=pod\n\ntext\n\n=cut\n").unwrap_or_else(|e| panic!("expected POD alone to parse, got error: {}", e.message));
+    assert!(prog.statements.iter().all(|s| matches!(s.kind, StmtKind::Empty)), "POD yields no statements, got {:?}", prog.statements);
+}
+
+#[test]
+fn pod_before_the_end_marker() {
+    let e = sole_expr("1;\n\n=pod\n\n=cut\n\n__END__\n");
+    assert!(matches!(e.kind, ExprKind::IntLit(1)), "expected the statement 1, got {:?}", e.kind);
+}
+
+#[test]
+fn pod_before_a_closing_brace() {
+    let prog = try_parse("sub f {\n=pod\n\n=cut\n}\n").unwrap_or_else(|e| panic!("expected POD in a block to parse, got error: {}", e.message));
+    let StmtKind::SubDecl(sub) = &prog.statements[0].kind else { panic!("expected SubDecl, got {:?}", prog.statements) };
+    assert!(sub.body.statements.iter().all(|s| matches!(s.kind, StmtKind::Empty)), "POD yields no statements, got {:?}", sub.body.statements);
+}
+
+#[test]
+fn anon_sub_call_at_statement_start() {
+    // `sub {` begins an expression, not a declaration, so an operator may follow the body.
+    let e = sole_expr("sub { 1 }->();");
+    assert!(
+        matches!(&e.kind, ExprKind::MethodCall(callee, m, args) if m.is_empty() && args.is_empty() && matches!(callee.kind, ExprKind::AnonSub(..))),
+        "expected a call of the anonymous sub, got {:?}",
+        e.kind
+    );
+}
+
+/// The arguments of `e` if it is the print operator `op` with a block filehandle that mentions `$handle_var`.  The node
+/// that holds the block is left open, but it is code that yields the handle, never an anonymous hash.
+fn block_print_args<'a>(e: &'a Expr, op: &str, handle_var: &str) -> Option<&'a [Expr]> {
+    match &e.kind {
+        ExprKind::PrintOp(name, Some(handle), args)
+            if name == op && !matches!(handle.kind, ExprKind::AnonHash(_)) && format!("{:?}", handle.kind).contains(&format!("ScalarVar({handle_var:?})")) =>
+        {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn print_to_a_block_filehandle() {
+    fn is_print_to(e: &Expr, op: &str, handle_var: &str, is_arg: fn(&ExprKind) -> bool) -> bool {
+        matches!(block_print_args(e, op, handle_var), Some([arg]) if is_arg(&arg.kind))
+    }
+    assert_exprs(
+        "each block gives the filehandle, and one argument follows it",
+        &[
+            ("print {$fh} 1;", |e| is_print_to(e, "CORE::print", "fh", |a| matches!(a, ExprKind::IntLit(1)))),
+            ("print { $fh } \"hello\";", |e| is_print_to(e, "CORE::print", "fh", |a| matches!(a, ExprKind::StringLit(s) if s == "hello"))),
+            ("print {$fh} $x;", |e| is_print_to(e, "CORE::print", "fh", |a| matches!(a, ExprKind::ScalarVar(n) if n == "x"))),
+            ("print({$fh} 1);", |e| is_print_to(e, "CORE::print", "fh", |a| matches!(a, ExprKind::IntLit(1)))),
+            ("print {$ok ? $a : $b} 1;", |e| is_print_to(e, "CORE::print", "ok", |a| matches!(a, ExprKind::IntLit(1)))),
+            ("printf {$fh} \"x\";", |e| is_print_to(e, "CORE::printf", "fh", |a| matches!(a, ExprKind::StringLit(s) if s == "x"))),
+        ],
+    );
+}
+
+#[test]
+fn print_to_a_block_filehandle_without_args_is_a_syntax_error() {
+    // Unlike `print STDERR;`, a block filehandle must be followed by an argument; `$_` is not implied.
+    for src in ["print {$fh};", "print({$fh});", "printf {$fh};"] {
+        assert_syntax_error(src);
+    }
+}
+
+#[test]
+fn print_of_an_anonymous_hash() {
+    // Not every `{` after `print` is a filehandle: perl takes an empty pair of braces, or one that begins with a word
+    // and `=>`, as an anonymous hash.
+    fn prints_hash(e: &Expr, elems: usize) -> bool {
+        matches!(&e.kind, ExprKind::PrintOp(_, None, args)
+            if matches!(args.as_slice(), [Expr { kind: ExprKind::AnonHash(items), .. }] if items.len() == elems))
+    }
+    assert_exprs("each prints an anonymous hash", &[("print {};", |e| prints_hash(e, 0)), ("print {a => 1};", |e| prints_hash(e, 2))]);
+}
+
+#[test]
+fn print_to_a_block_filehandle_with_several_args() {
+    fn prints_1_2(e: &Expr) -> bool {
+        matches!(block_print_args(e, "CORE::print", "fh"), Some([Expr { kind: ExprKind::IntLit(1), .. }, Expr { kind: ExprKind::IntLit(2), .. }]))
+    }
+    assert_exprs(
+        "each prints 1 and 2 to the filehandle",
+        &[("print {$fh} 1, 2;", prints_1_2), ("print({$fh} 1, 2);", prints_1_2), ("print {$fh} 1 => 2;", prints_1_2)],
+    );
 }

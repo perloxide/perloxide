@@ -490,7 +490,7 @@ impl Expr {
             }
 
             // ── Element access: base and index are scalar (single-value access). ──
-            ExprKind::ArrayElem(base, index) | ExprKind::HashElem(base, index) => {
+            ExprKind::ArrayElem(base, index) | ExprKind::HashElem(base, index) | ExprKind::GlobSlot(base, index) => {
                 queue.push((base, Context::Scalar));
                 queue.push((index, Context::Scalar));
             }
@@ -935,6 +935,11 @@ pub enum ExprKind {
 
     /// `$ref->[idx]`, `$ref->{key}`.
     ArrowDeref(Box<Expr>, ArrowTarget),
+
+    /// `*glob{THING}` — a glob slot: the glob (a `GlobVar`, or a `Deref` with the glob sigil) and the slot name.
+    /// Distinct from `ArrowDeref`, because `*X{IO}` is the IO handle in the glob while `*X->{IO}` is `$X{IO}`, an
+    /// element of the hash `%X`.  Mirrors Perl's `gelem` op.
+    GlobSlot(Box<Expr>, Box<Expr>),
 
     // ── References ────────────────────────────────────────────
     /// `\$x`, `\@a`, `\%h`, `\&sub`.
